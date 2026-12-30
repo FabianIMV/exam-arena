@@ -73,7 +73,7 @@ Seamless internationalization powered by [`assets/js/i18n.js`](assets/js/i18n.js
 ### 🔄 Idempotent Cross-Device Cloud Sync (Supabase + `@fabianimv/study-tracker`)
 Study seamlessly across desktop, tablet, and mobile browsers:
 - **Offline-First:** All answers and study sessions are stored instantly in browser `localStorage`.
-- **Atomic PostgreSQL RPC (`supabase/schema.sql`):** Sync merges data bi-directionally keyed by user email. Sessions are deduplicated by `id`, and question responses are merged as a mathematical set union over `session|question|at`.
+- **Atomic PostgreSQL RPC (`supabase/schema.sql`):** Sync merges data bi-directionally, unlocked by email plus a private sync code. Sessions are deduplicated by `id`, and question responses are merged as a mathematical set union over `session|question|at`.
 - **Zero Race Conditions:** Desktop and mobile progress never overwrite or duplicate each other, even when studying offline on multiple devices simultaneously.
 
 ### ⌨️ Modern UI & Keyboard-First UX
@@ -128,10 +128,10 @@ You can sync your study history across devices for free using Supabase in under 
 ### Step 2: Execute `supabase/schema.sql`
 1. In your Supabase project dashboard, navigate to the **SQL Editor** on the left sidebar.
 2. Click **New query**, paste the entire contents of [`supabase/schema.sql`](supabase/schema.sql), and click **Run** (<kbd>Ctrl</kbd>+<kbd>Enter</kbd> / <kbd>Cmd</kbd>+<kbd>Enter</kbd>).
+   The same script upgrades an existing project: it keeps all saved progress and can be run more than once.
 3. This creates:
-   - The `exam_arena_progress` table secured by Row Level Security (RLS).
-   - The idempotent PostgreSQL function `sync_exam_progress(p_email, p_client_data)`.
-   - Granular public `anon` policies allowing serverless client execution.
+   - The `exam_arena_progress` table, closed to the public API (RLS on, no policies, no grants).
+   - The idempotent PostgreSQL function `sync_exam_progress(p_email, p_code, p_client_data)`, the only way in.
 
 ### Step 3: Connect via the App UI
 1. In Supabase, go to **Project Settings** → **API** and copy:
@@ -140,10 +140,17 @@ You can sync your study history across devices for free using Supabase in under 
 2. Open [Exam Arena](https://fabianimv.github.io/exam-arena/) in your browser.
 3. Click the **☁️ Sync** button in the header.
 4. Enter your email, paste your Supabase URL and Anon Key, and click **Save & Sync Now** (or **Guardar y sincronizar ahora**).
-5. All 18 exam tracks will immediately sync bidirectionally!
+5. On your first device, leave the sync code empty: one is created for you. **Save it.**
+6. On every other device, enter the same email and the same code. All 18 exam tracks sync bidirectionally!
+
+### Sync Code
+The anon key is public, so an email alone cannot protect anything. Each email is locked with a random 20-character code created in the browser; the database only stores its SHA-256 hash. Rows saved before this change are locked by the first device that syncs them.
+
+- **Lost code:** the project owner can run `update public.exam_arena_progress set code_hash = null where email = '<email>';` in the SQL Editor. The next device that syncs that email creates a new code. Progress is kept.
+- **Going back:** [`supabase/rollback-sync-code.sql`](supabase/rollback-sync-code.sql) restores the email-only function for the previous app version. Progress is kept and the table stays closed.
 
 > [!TIP]
-> If you are hosting your own fork on GitHub Pages, you can also hardcode your URL and anon key into `DEFAULT_SUPABASE_URL` and `DEFAULT_SUPABASE_ANON_KEY` inside [`assets/js/cloud-sync.js`](assets/js/cloud-sync.js) so users only need to type their email to sync.
+> If you are hosting your own fork on GitHub Pages, you can also hardcode your URL and anon key into `DEFAULT_SUPABASE_URL` and `DEFAULT_SUPABASE_ANON_KEY` inside [`assets/js/cloud-sync.js`](assets/js/cloud-sync.js) so users only need their email and sync code.
 
 ---
 
@@ -187,7 +194,8 @@ exam-arena/
 │   ├── azure/exam.js                    # Azure AZ-104 · 130 scenarios
 │   └── aws/exam.js                      # AWS SAA-C03 · 44 scenarios
 └── supabase/
-    └── schema.sql                       # Production-ready PostgreSQL RLS table & idempotent RPC function
+    ├── schema.sql                       # Closed table & idempotent RPC, unlocked by email + sync code
+    └── rollback-sync-code.sql           # Restores the previous email-only RPC
 ```
 
 ---

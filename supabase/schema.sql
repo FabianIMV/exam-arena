@@ -1,26 +1,35 @@
 -- =============================================================================
 -- Cloud & SRE Exam Arena · Supabase Schema & Idempotent Cloud Sync
--- Persistencia en la nube e idempotencia multi-dispositivo por correo electrónico
+-- Persistencia en la nube e idempotencia multi-dispositivo por correo + código
 --
 -- INSTRUCCIONES DE INSTALACIÓN / SETUP INSTRUCTIONS:
 -- 1. Ve a tu proyecto en Supabase (https://supabase.com/dashboard).
 -- 2. En el menú lateral izquierdo, haz clic en "SQL Editor".
 -- 3. Haz clic en "New query", pega todo el contenido de este archivo y presiona "Run" (Ctrl+Enter / Cmd+Enter).
--- 4. ¡Listo! La tabla pública y la función RPC quedarán configuradas con Row Level Security (RLS)
---    listas para ser consumidas de forma segura directamente desde GitHub Pages con tu anon key.
+-- Sirve igual para un proyecto nuevo y para actualizar uno que ya tiene datos:
+-- no borra ni modifica el progreso guardado, y se puede ejecutar más de una vez.
 --
 -- IN ENGLISH:
 -- 1. Go to your Supabase project dashboard (https://supabase.com/dashboard).
 -- 2. Open the "SQL Editor" from the left navigation panel.
 -- 3. Click "New query", paste this entire script, and click "Run".
--- 4. Done! The table and RPC sync function are now secured with RLS and ready
---    for serverless syncing from GitHub Pages using your public anon key.
+-- It works for a new project and for upgrading one that already has data: it
+-- never deletes or rewrites saved progress, and it is safe to run again.
+--
+-- MODELO DE SEGURIDAD / SECURITY MODEL:
+-- La anon key es pública, así que la tabla no se expone a la API. El único
+-- acceso es sync_exam_progress(), que exige correo + código de sincronización.
+-- El código lo genera el navegador y aquí solo se guarda su hash SHA-256.
+-- The anon key is public, so the table is not exposed to the API. The only way
+-- in is sync_exam_progress(), which requires email + sync code. The browser
+-- generates the code and only its SHA-256 hash is stored here.
 -- =============================================================================
+
+begin;
 
 -- -----------------------------------------------------------------------------
 -- 1. TABLA PRINCIPAL: exam_arena_progress
--- Almacena el progreso unificado por email (clave primaria normalizada).
--- Cada fila contiene los datos de los 4 simuladores de examen en formato JSONB.
+-- Una fila por correo, con los datos de todos los exámenes en formato JSONB.
 -- -----------------------------------------------------------------------------
 create table if not exists public.exam_arena_progress (
   email text primary key check (char_length(trim(email)) >= 3),
@@ -28,86 +37,70 @@ create table if not exists public.exam_arena_progress (
   updated_at timestamptz not null default now()
 );
 
--- Comentarios explicativos en el catálogo de PostgreSQL
+-- Hash del código. Queda nulo en las filas anteriores a este cambio: la primera
+-- sincronización con código las reclama y desde ahí solo se abren con ese código.
+alter table public.exam_arena_progress add column if not exists code_hash text;
+
 comment on table public.exam_arena_progress is
-  'Progreso de estudio de Exam Arena persistido por email del usuario (SRE, GCP, Azure, AWS).';
+  'Progreso de estudio de Exam Arena por correo. Sin acceso directo desde la API: usar sync_exam_progress().';
 comment on column public.exam_arena_progress.email is
   'Correo electrónico del usuario, normalizado en minúsculas y sin espacios.';
 comment on column public.exam_arena_progress.data is
-  'Mapa JSONB por appId (sre-incidents, gcp-genai-leader, az-104, aws-saa-c03) con sessions y answers.';
+  'Mapa JSONB por appId (sre-incidents, gcp-genai-leader, az-104, aws-saa-c03...) con sessions y answers.';
 comment on column public.exam_arena_progress.updated_at is
   'Marca de tiempo UTC de la última sincronización exitosa.';
+comment on column public.exam_arena_progress.code_hash is
+  'SHA-256 (hex) del código de sincronización. Nulo: fila aún sin reclamar.';
 
 -- -----------------------------------------------------------------------------
--- 2. ROW LEVEL SECURITY (RLS) & POLÍTICAS DE ACCESO
--- Permite que clientes web estáticos (GitHub Pages) lean y guarden su progreso
--- utilizando únicamente la Supabase Anon Public Key sin intermediarios backend.
+-- 2. CIERRE DEL ACCESO DIRECTO
+-- RLS activo y sin políticas, más privilegios revocados: anon y authenticated no
+-- pueden leer, listar, escribir ni borrar filas de la tabla.
 -- -----------------------------------------------------------------------------
 alter table public.exam_arena_progress enable row level security;
 
--- Limpieza de políticas previas si se vuelve a ejecutar el script
 drop policy if exists "Allow public select on exam_arena_progress" on public.exam_arena_progress;
 drop policy if exists "Allow public insert on exam_arena_progress" on public.exam_arena_progress;
 drop policy if exists "Allow public update on exam_arena_progress" on public.exam_arena_progress;
 drop policy if exists "Allow public delete on exam_arena_progress" on public.exam_arena_progress;
+drop policy if exists exam_arena_public_select on public.exam_arena_progress;
+drop policy if exists exam_arena_public_insert on public.exam_arena_progress;
+drop policy if exists exam_arena_public_update on public.exam_arena_progress;
+drop policy if exists exam_arena_public_delete on public.exam_arena_progress;
 
--- Lectura: los clientes pueden consultar el progreso por su email
-create policy "Allow public select on exam_arena_progress"
-  on public.exam_arena_progress
-  for select
-  to anon, authenticated
-  using (true);
+revoke all on table public.exam_arena_progress from public, anon, authenticated;
 
--- Inserción: permite crear un registro inicial de progreso
-create policy "Allow public insert on exam_arena_progress"
-  on public.exam_arena_progress
-  for insert
-  to anon, authenticated
-  with check (true);
-
--- Actualización: permite actualizar el progreso con nuevos intentos o sesiones
-create policy "Allow public update on exam_arena_progress"
-  on public.exam_arena_progress
-  for update
-  to anon, authenticated
-  using (true)
-  with check (true);
-
--- Eliminación: permite desconectar o limpiar datos si el usuario lo solicita
-create policy "Allow public delete on exam_arena_progress"
-  on public.exam_arena_progress
-  for delete
-  to anon, authenticated
-  using (true);
-
--- Conceder permisos de tabla a los roles anon y authenticated de Supabase
-grant select, insert, update, delete on table public.exam_arena_progress to anon, authenticated;
+-- La versión anterior aceptaba el correo solo, sin código.
+drop function if exists public.sync_exam_progress(text, jsonb);
 
 -- -----------------------------------------------------------------------------
 -- 3. FUNCIÓN RPC ATÓMICA E IDEMPOTENTE: sync_exam_progress
--- Fusiona de forma bidireccional e idempotente los datos locales del cliente
--- con los datos existentes en el servidor.
+-- Comprueba el código y fusiona los datos del cliente con los del servidor.
 --
--- REGLAS DE RESOLUCIÓN DE CONFLICTOS:
--- - Email: siempre normalizado a minúsculas y sin espacios en blanco.
--- - Sesiones (sessions): unificadas por su 'id' único. Si una versión tiene
---   endedAt no nulo (sesión finalizada) y otra aún tiene endedAt nulo (sesión abierta),
---   se conserva siempre la sesión finalizada (o con mayor timestamp endedAt).
--- - Respuestas (answers): unificadas por la clave única compuesta:
---   session || '|' || question || '|' || at.
+-- - Correo: siempre normalizado a minúsculas y sin espacios en blanco.
+-- - Código: se ignoran guiones, espacios y mayúsculas. Mínimo 20 caracteres.
+-- - Sesiones (sessions): unificadas por su 'id' único. Entre una finalizada y una
+--   abierta se conserva la finalizada (o la de mayor timestamp endedAt).
+-- - Respuestas (answers): unificadas por session || '|' || question || '|' || at.
 --   Garantiza CERO duplicados sin importar cuántas veces se sincronice.
+--
+-- Errores que la app reconoce: exam_arena_wrong_code, exam_arena_invalid_code.
 -- -----------------------------------------------------------------------------
 create or replace function public.sync_exam_progress(
   p_email text,
+  p_code text,
   p_client_data jsonb
 )
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = ''
 as $$
 declare
   v_email text;
+  v_code text;
+  v_hash text;
+  v_stored_hash text;
   v_server_data jsonb;
   v_app_keys text[];
   app_id text;
@@ -118,25 +111,37 @@ declare
   v_app_obj jsonb;
   v_merged jsonb := '{}'::jsonb;
 begin
-  -- 1. Normalización y validación estricta del correo
+  -- 1. Normalización y validación del correo y del código
   v_email := lower(trim(p_email));
   if v_email is null or char_length(v_email) < 3 then
     raise exception 'exam_arena: Dirección de correo inválida ("%")', p_email;
   end if;
+
+  v_code := upper(regexp_replace(coalesce(p_code, ''), '[^A-Za-z0-9]', '', 'g'));
+  if char_length(v_code) < 20 then
+    raise exception 'exam_arena_invalid_code';
+  end if;
+  v_hash := encode(sha256(convert_to(v_code, 'UTF8')), 'hex');
 
   -- 2. Asegurar que p_client_data sea un objeto JSON válido
   if p_client_data is null or jsonb_typeof(p_client_data) <> 'object' then
     p_client_data := '{}'::jsonb;
   end if;
 
-  -- 3. Bloqueo pesimista de fila (FOR UPDATE) para prevenir carreras en sincronizaciones concurrentes
-  select data into v_server_data
+  -- 3. Crear la fila si no existe y bloquearla (FOR UPDATE) para que dos
+  --    dispositivos no se pisen. Una fila sin código queda con el de esta llamada.
+  insert into public.exam_arena_progress (email, data, code_hash)
+  values (v_email, '{}'::jsonb, v_hash)
+  on conflict (email) do nothing;
+
+  select coalesce(data, '{}'::jsonb), code_hash
+  into v_server_data, v_stored_hash
   from public.exam_arena_progress
   where email = v_email
   for update;
 
-  if not found or v_server_data is null then
-    v_server_data := '{}'::jsonb;
+  if v_stored_hash is not null and v_stored_hash <> v_hash then
+    raise exception 'exam_arena_wrong_code';
   end if;
 
   -- 4. Obtener la unión de todos los appIds presentes en servidor o cliente
@@ -220,20 +225,31 @@ begin
     end loop;
   end if;
 
-  -- 6. Upsert atómico en la tabla exam_arena_progress
-  insert into public.exam_arena_progress (email, data, updated_at)
-  values (v_email, v_merged, now())
-  on conflict (email) do update
-  set data = excluded.data,
-      updated_at = now();
+  -- 6. Guardar el resultado
+  update public.exam_arena_progress
+  set data = v_merged,
+      code_hash = v_hash,
+      updated_at = now()
+  where email = v_email;
 
   -- 7. Devolver el JSON consolidado completo al cliente
   return v_merged;
 end;
 $$;
 
-comment on function public.sync_exam_progress(text, jsonb) is
-  'Sincroniza y fusiona de forma atómica e idempotente el progreso del examen por correo.';
+comment on function public.sync_exam_progress(text, text, jsonb) is
+  'Sincroniza y fusiona de forma atómica e idempotente el progreso, previa comprobación de correo + código.';
 
--- Conceder ejecución de la función RPC a roles anon y authenticated de Supabase
-grant execute on function public.sync_exam_progress(text, jsonb) to anon, authenticated;
+revoke all on function public.sync_exam_progress(text, text, jsonb) from public;
+grant execute on function public.sync_exam_progress(text, text, jsonb) to anon, authenticated;
+
+commit;
+
+-- Que la API de Supabase vea la función nueva de inmediato.
+notify pgrst, 'reload schema';
+
+-- -----------------------------------------------------------------------------
+-- SI ALGUIEN PIERDE SU CÓDIGO / LOST CODE (solo el dueño del proyecto, desde el SQL Editor):
+-- deja la fila sin código y la próxima sincronización con ese correo la reclama.
+--   update public.exam_arena_progress set code_hash = null where email = '<correo>';
+-- -----------------------------------------------------------------------------
